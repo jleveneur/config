@@ -1,0 +1,125 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": [
+    "Dependency update policy shared by jleveneur's repositories: `\"extends\": [\"github>jleveneur/config\"]`.",
+    "Default posture: everything auto-merges once CI is green. Only the cases where a green CI run is not evidence of safety are carved out."
+  ],
+  "extends": [
+    "config:recommended",
+    ":dependencyDashboard",
+    ":semanticCommits",
+    "helpers:pinGitHubActionDigests"
+  ],
+  "timezone": "Europe/Paris",
+  "schedule": [
+    "before 6am on monday"
+  ],
+  "rangeStrategy": "pin",
+  "minimumReleaseAge": "3 days",
+  "prConcurrentLimit": 8,
+  "automerge": true,
+  "automergeType": "pr",
+  "platformAutomerge": true,
+  "lockFileMaintenance": {
+    "enabled": true,
+    "automerge": true
+  },
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "schedule": [
+      "at any time"
+    ],
+    "minimumReleaseAge": null,
+    "labels": [
+      "security",
+      "priority: high"
+    ]
+  },
+  "packageRules": [
+    {
+      "description": "What the server runs. `chore(deps)` makes no release, so a bump would wait off the server until something else is released.",
+      "matchFileNames": [
+        "deploy/**",
+        "**/Dockerfile"
+      ],
+      "semanticCommitType": "fix"
+    },
+    {
+      "description": "engines is a floor, not a selection: pinning it would rewrite it to the newest runtime, contradicting devEngines.runtime and packageManager.",
+      "matchDepTypes": [
+        "engines"
+      ],
+      "rangeStrategy": "replace"
+    },
+    {
+      "matchDepTypes": [
+        "devDependencies"
+      ],
+      "matchUpdateTypes": [
+        "patch",
+        "minor"
+      ],
+      "groupName": "dev dependencies"
+    },
+    {
+      "description": "Type definitions travel with the library they describe; split, the PR cannot pass typecheck on its own.",
+      "matchPackageNames": [
+        "@types/**"
+      ],
+      "matchUpdateTypes": [
+        "patch",
+        "minor"
+      ],
+      "groupName": "type definitions"
+    },
+    {
+      "description": "tsgolint is built against a specific TypeScript release, so they move together, and a TypeScript minor routinely surfaces new type errors.",
+      "matchPackageNames": [
+        "typescript",
+        "oxlint-tsgolint",
+        "oxlint",
+        "oxfmt"
+      ],
+      "groupName": "typescript toolchain",
+      "automerge": false
+    },
+    {
+      "description": "A Drizzle bump can change generated SQL, so it is always a deliberate move.",
+      "matchPackageNames": [
+        "drizzle-orm",
+        "drizzle-kit"
+      ],
+      "groupName": "drizzle",
+      "automerge": false
+    },
+    {
+      "description": "oRPC 2 is still beta: a bump can change the wire format or the handler API, and server and client move together.",
+      "matchPackageNames": [
+        "@orpc/**"
+      ],
+      "groupName": "orpc",
+      "automerge": false
+    },
+    {
+      "description": "Auth changes are security changes, and a session or cookie regression is not something a green build catches.",
+      "matchPackageNames": [
+        "better-auth"
+      ],
+      "groupName": "better-auth",
+      "automerge": false
+    },
+    {
+      "description": "Majors are reviewed on their own terms, and released from the dashboard rather than opened automatically.",
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "automerge": false,
+      "dependencyDashboardApproval": true,
+      "labels": [
+        "dependencies",
+        "major"
+      ],
+      "minimumReleaseAge": "14 days"
+    }
+  ]
+}

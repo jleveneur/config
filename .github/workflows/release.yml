@@ -1,0 +1,69 @@
+name: Release
+
+# Keeps the release pull request up to date and publishes the release once it
+# is merged; the caller's Deploy workflow then puts it in production. The
+# caller runs it once CI has passed on `main`, so a red `main` neither proposes
+# nor publishes a release:
+#
+#   on:
+#     workflow_run:
+#       workflows: [CI]
+#       types: [completed]
+#       branches: [main]
+#   concurrency:
+#     group: release
+#     cancel-in-progress: false
+#   permissions: {}
+#   jobs:
+#     release:
+#       uses: jleveneur/config/.github/workflows/release.yml@<sha> # v1.0.0
+#       secrets: inherit
+#       with:
+#         app-client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+#
+# release-please (the caller's release-please-config.json) reads the
+# Conventional Commits since the last release, proposes the next version from
+# them (a `fix` bumps the patch, a `feat` the minor, a `!` the major) with its
+# CHANGELOG.md entry, and leaves the pull request open while more merges land.
+# Only the commit types listed without `hidden` in that config open a release.
+#
+# It acts as a GitHub App, not with the run's GITHUB_TOKEN: what that token
+# creates runs no workflow, so CI would never run on the release pull request
+# and the release would never start a deploy. The App, installed on the
+# caller with read and write access to contents, issues and pull requests,
+# gives its client ID (an input) and the RELEASE_APP_PRIVATE_KEY secret.
+on:
+  workflow_call:
+    inputs:
+      app-client-id:
+        description: The client ID of the GitHub App release-please acts as
+        type: string
+        required: true
+    secrets:
+      RELEASE_APP_PRIVATE_KEY:
+        required: true
+
+permissions: {}
+
+jobs:
+  release:
+    name: Release
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        id: app
+        with:
+          client-id: ${{ inputs.app-client-id }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
+
+      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          token: ${{ steps.app.outputs.token }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json

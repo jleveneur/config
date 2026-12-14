@@ -1,0 +1,309 @@
+name: CI
+
+# The checks a repository runs on every pull request and on `main`. Each job is
+# switched on by an input, so a Bun monorepo, a single Next.js app and the VPS
+# repository call the same workflow:
+#
+#   jobs:
+#     checks:
+#       uses: jleveneur/config/.github/workflows/ci.yml@<sha> # v1.0.0
+#       permissions:
+#         contents: read
+#         id-token: write
+#       with:
+#         database: true
+#         integration: true
+#         e2e: apps/web/package.json
+#         caddy: deploy/caddy
+#     ci:
+#       name: CI
+#       if: always()
+#       needs: checks
+#       runs-on: ubuntu-latest
+#       steps:
+#         - run: test "${{ needs.checks.result }}" = success
+#
+# The ruleset on `main` and the Deploy workflow both look for a check named
+# `CI`. A called job's check is named `<caller job> / <job>`, so that one job
+# stays in the caller, and fails unless every job here succeeded.
+on:
+  workflow_call:
+    inputs:
+      env:
+        description: KEY=value lines set in every job. Placeholders only, never a secret
+        type: string
+        default: ""
+      scripts:
+        description: The package.json scripts the Check job runs, in order. Empty skips the job
+        type: string
+        default: format:check lint typecheck knip react-doctor test
+      build:
+        description: Run `bun run build` after the scripts
+        type: boolean
+        default: true
+      database:
+        description: Start Postgres beside the Integration and Browser jobs, and run `bun run db:migrate`
+        type: boolean
+        default: false
+      integration:
+        description: Run `bun run test:integration`
+        type: boolean
+        default: false
+      e2e:
+        description: The package.json that pins @playwright/test, where Chromium is installed. Empty skips the Browser job
+        type: string
+        default: ""
+      e2e-env:
+        description: KEY=value lines set in the Browser job after `env`, for what the browser run needs differently
+        type: string
+        default: ""
+      caddy:
+        description: A directory of Caddy sites files to validate and format-check. Empty skips the job
+        type: string
+        default: ""
+      turbo-team:
+        description: The Vercel team of the Turborepo Remote Cache (the caller's TURBO_TEAM variable). Empty leaves it off
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  TURBO_TELEMETRY_DISABLED: 1
+  DO_NOT_TRACK: 1
+  # Keep in step with the Caddy the server runs.
+  CADDY_IMAGE: caddy:2.11.7-alpine
+
+jobs:
+  check:
+    name: Check
+    if: inputs.scripts != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # `id-token` for the Remote Cache's OIDC exchange.
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Bun (from `packageManager`) installs the packages and runs every
+      # script. `--frozen-lockfile` because an out-of-date lockfile has to fail
+      # CI rather than be silently resolved.
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+
+      - name: Set the job's variables
+        env:
+          LINES: ${{ inputs.env }}
+        run: printf '%s\n' "$LINES" | grep -E '^[A-Z_][A-Z0-9_]*=' >> "$GITHUB_ENV" || true
+
+      # Vercel Remote Cache: a task whose inputs and declared variables have
+      # not changed is replayed instead of run. The action trades this job's
+      # GitHub OIDC token for a short-lived Turborepo token (the team's OIDC
+      # policy names the repository), so no secret is stored.
+      - name: Set up the Turborepo Remote Cache
+        if: inputs.turbo-team != ''
+        uses: vercel/setup-turborepo-remote-cache-action@49d7b1b46ba4c9251e1977986bfe18336feabc8f # v1.1.0
+        with:
+          team: ${{ inputs.turbo-team }}
+
+      # One group per script, so a failure names its script.
+      - name: Run the scripts
+        env:
+          SCRIPTS: ${{ inputs.scripts }}
+        run: |
+          for script in $SCRIPTS; do
+            echo "::group::bun run $script"
+            if ! bun run "$script"; then
+              echo "::endgroup::"
+              echo "::error::bun run $script failed"
+              exit 1
+            fi
+            echo "::endgroup::"
+          done
+
+      # The PR title becomes the squashed commit message, so it is the thing
+      # that has to satisfy commitlint. The commit-msg hook covers local
+      # commits. Through the environment, not interpolated: a title is
+      # untrusted input.
+      - name: Lint the PR title
+        if: github.event_name == 'pull_request'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: printf '%s\n' "$PR_TITLE" | bunx commitlint
+
+      # `next build` evaluates route modules, which validate the environment:
+      # the `env` placeholders are enough to prove the apps compile.
+      - if: inputs.build
+        run: bun run build
+
+  caddy:
+    name: Caddy
+    if: inputs.caddy != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SITES: ${{ inputs.caddy }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The server's Caddyfile holds the global options and imports every
+      # project's file from /etc/caddy/sites. This one stands in for it, so a
+      # broken sites file fails here rather than at deploy time.
+      - name: Validate the sites files
+        run: |
+          printf '{\n\temail ci@example.invalid\n}\n\nimport /etc/caddy/sites/*.caddy\n' > "$RUNNER_TEMP/Caddyfile"
+          docker run --rm \
+            -v "$RUNNER_TEMP/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            -v "$PWD/$SITES:/etc/caddy/sites:ro" \
+            "$CADDY_IMAGE" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+
+      - name: Check their formatting
+        run: |
+          failed=0
+          for file in "$SITES"/*.caddy; do
+            if docker run --rm -v "$PWD/$SITES:/sites:ro" "$CADDY_IMAGE" \
+              caddy fmt --diff "/sites/$(basename "$file")" | grep -E '^[+-]'; then
+              echo "::error file=$file::not formatted, run caddy fmt --overwrite"
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+  integration:
+    name: Integration
+    if: inputs.integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    # An empty image starts no container.
+    services:
+      postgres:
+        image: ${{ inputs.database && 'postgres:18-alpine' || '' }}
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: app
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+
+      - name: Set the job's variables
+        env:
+          LINES: ${{ inputs.env }}
+        run: printf '%s\n' "$LINES" | grep -E '^[A-Z_][A-Z0-9_]*=' >> "$GITHUB_ENV" || true
+
+      - if: inputs.database
+        run: bun run db:migrate
+      - run: bun run test:integration
+
+  e2e:
+    name: Browser
+    if: inputs.e2e != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # `id-token` for the Remote Cache's OIDC exchange.
+    permissions:
+      contents: read
+      id-token: write
+
+    services:
+      postgres:
+        image: ${{ inputs.database && 'postgres:18-alpine' || '' }}
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: app
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      PLAYWRIGHT_PACKAGE: ${{ inputs.e2e }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+
+      - name: Set the job's variables
+        env:
+          LINES: ${{ inputs.env }}
+          E2E_LINES: ${{ inputs.e2e-env }}
+        run: printf '%s\n%s\n' "$LINES" "$E2E_LINES" | grep -E '^[A-Z_][A-Z0-9_]*=' >> "$GITHUB_ENV" || true
+
+      - name: Set up the Turborepo Remote Cache
+        if: inputs.turbo-team != ''
+        uses: vercel/setup-turborepo-remote-cache-action@49d7b1b46ba4c9251e1977986bfe18336feabc8f # v1.1.0
+        with:
+          team: ${{ inputs.turbo-team }}
+
+      # In a Turborepo, when every suite's pass is already cached, `test:e2e`
+      # replays it and starts no browser and no server, so the database and
+      # Chromium are not needed. The dry run asks the same question with the
+      # same environment; it also lists packages with no `test:e2e` script,
+      # always a miss.
+      - name: Check whether the browser tests replay from the cache
+        id: e2e
+        run: |
+          status=""
+          if [ -f turbo.json ]; then
+            status="$(bunx turbo run test:e2e --dry=json 2>/dev/null | jq -r '[.tasks[] | select(.task == "test:e2e" and .command != "<NONEXISTENT>") | .cache.status] | unique | join(",")')"
+          fi
+          echo "test:e2e cache: ${status:-none}"
+          echo "replay=$([ "$status" = HIT ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - if: inputs.database && steps.e2e.outputs.replay != 'true'
+        run: bun run db:migrate
+
+      # Chromium comes from GitHub's cache, keyed on the Playwright version
+      # pinned in `e2e`, so a run only downloads it from Playwright's CDN when
+      # that version changes. Its system libraries are already on GitHub's
+      # runners: `install-deps` would only add fonts and xvfb through apt,
+      # whose mirror stalls jobs.
+      - name: Read the Playwright version
+        if: steps.e2e.outputs.replay != 'true'
+        id: playwright
+        run: |
+          echo "version=$(jq -r '.devDependencies["@playwright/test"]' "$PLAYWRIGHT_PACKAGE")" >> "$GITHUB_OUTPUT"
+          echo "dir=$(dirname "$PLAYWRIGHT_PACKAGE")" >> "$GITHUB_OUTPUT"
+      - name: Restore Chromium
+        if: steps.e2e.outputs.replay != 'true'
+        id: browsers
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}
+      - name: Install Chromium
+        if: steps.e2e.outputs.replay != 'true' && steps.browsers.outputs.cache-hit != 'true'
+        timeout-minutes: 5
+        working-directory: ${{ steps.playwright.outputs.dir }}
+        run: bunx playwright install chromium
+
+      - run: bun run test:e2e
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: playwright-report
+          path: |
+            **/playwright-report/
+            !**/node_modules/**
+          retention-days: 7

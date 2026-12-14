@@ -1,0 +1,405 @@
+name: Deploy
+
+# Puts a commit of `main` on the VPS: it checks the commit, builds its images
+# (Images workflow) unless GHCR already has them, then, over SSH, writes the
+# `.env` files from the caller's `production` environment, copies the commit's
+# files, starts its Compose projects, installs its Caddy sites and checks the
+# public URLs. Everything sent comes from the commit being deployed, so a
+# rollback rolls the compose files and the Caddy sites back with the images.
+#
+# An app deploys on its releases, and by hand to redeploy or to roll back (or
+# forward) to another release or any commit of `main`:
+#
+#   on:
+#     release:
+#       types: [published]
+#     workflow_dispatch:
+#       inputs:
+#         ref:
+#           description: Release tag or full commit SHA (defaults to the latest release)
+#         rebuild:
+#           type: boolean
+#   concurrency:
+#     group: deploy
+#     cancel-in-progress: false
+#   jobs:
+#     deploy:
+#       uses: jleveneur/config/.github/workflows/deploy.yml@<sha> # v1.0.0
+#       secrets: inherit
+#       permissions:
+#         contents: read
+#         checks: read
+#         packages: write
+#       with:
+#         ref: ${{ inputs.ref || github.event.release.tag_name }}
+#         rebuild: ${{ inputs.rebuild || false }}
+#         images: '[{"name": "my-app", "dockerfile": "Dockerfile"}]'
+#         url: https://example.com
+#         files: deploy/compose.yml /srv/my-app/compose.yml
+#         env-files: /srv/my-app/.env RESEND_API_KEY! EMAIL_FROM! LOG_LEVEL
+#         compose: /srv/my-app MY_APP
+#         caddy: deploy/caddy/my-app.caddy
+#         checks: https://example.com/ 200
+#
+# The commit must be on `main` and have passed the `CI` check there.
+#
+# Over SSH as `deploy`, the one deploy account of the VPS (the vps
+# repository's server/deploy-user.sh): it owns the projects' directories in
+# /srv and their files in /etc/caddy/sites, is in the docker group, and may
+# only `sudo systemctl reload caddy` (and start the Hydromag backup). It
+# cannot create a directory in /srv: a new project is set up once as root
+# first (see the vps repository).
+#
+# Configuration, in the caller: the `production` environment holds
+# DEPLOY_SSH_KEY (the deploy account's private key) and DEPLOY_KNOWN_HOSTS
+# (the server's pinned host key), both set by the vps repository's
+# server/github-secrets.sh, and the values `env-files` names. Repository
+# variables give DEPLOY_HOST, optionally DEPLOY_USER, and DEPLOY_ENABLED=true
+# once the server is set up.
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Release tag or full commit SHA of `main` to deploy. Empty deploys the latest release
+        type: string
+        default: ""
+      tag-prefix:
+        description: What release tags start with. A release event with another tag deploys nothing
+        type: string
+        default: v
+      images:
+        description: 'JSON array of {"name", "dockerfile", "build_args"} for the Images workflow. Empty builds nothing'
+        type: string
+        default: "[]"
+      rebuild:
+        description: Build the images again even if GHCR already has them
+        type: boolean
+        default: false
+      url:
+        description: The environment's URL, shown on the deployment
+        type: string
+        required: true
+      files:
+        description: '"<repository path> <server path>" lines: copied before anything starts. A .sh file is made executable'
+        type: string
+        default: ""
+      env-files:
+        description: '"<server file> KEY[=NAME][!]…" lines: each file written whole from the production secrets and variables, NAME defaulting to KEY; ! marks a required value'
+        type: string
+        default: ""
+      compose:
+        description: '"<server directory> [PREFIX]" lines, started in order. With a PREFIX, the project runs the images built here: release.env sets PREFIX_TAG to the commit and PREFIX_RELEASE to the ref'
+        type: string
+        required: true
+      wait-timeout:
+        description: Seconds `docker compose up --wait` waits for the healthchecks
+        type: number
+        default: 180
+      caddy:
+        description: Repository paths of Caddy sites files, installed as /etc/caddy/sites/<name>
+        type: string
+        default: ""
+      checks:
+        description: '"<url> <status>" lines the public URLs must answer once deployed'
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  commit:
+    name: Check the commit
+    # DEPLOY_ENABLED stays unset until the server is ready.
+    if: >-
+      vars.DEPLOY_ENABLED == 'true' &&
+      (github.event_name != 'release' || startsWith(github.event.release.tag_name, inputs.tag-prefix))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      checks: read
+    outputs:
+      ref: ${{ steps.check.outputs.ref }}
+      sha: ${{ steps.check.outputs.sha }}
+    env:
+      REF: ${{ inputs.ref }}
+      TAG_PREFIX: ${{ inputs.tag-prefix }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+
+    steps:
+      # Only what `main` holds goes to production, and only once the CI
+      # workflow's `CI` job, which requires every other, has passed on that
+      # very commit.
+      - name: Check the commit
+        id: check
+        run: |
+          if [ -z "$REF" ]; then
+            REF="$(gh api "repos/$GH_REPO/releases" --jq "[.[] | select(.draft | not) | select(.tag_name | startswith(\"$TAG_PREFIX\"))][0].tag_name // empty")"
+            if [ -z "$REF" ]; then
+              echo "::error::There is no release to deploy"
+              exit 1
+            fi
+          fi
+          # It ends up in release.env on the server, so it stays plain.
+          if ! printf '%s' "$REF" | grep -Eq '^[A-Za-z0-9._@/-]+$'; then
+            echo "::error::'$REF' is not a tag or a commit SHA"
+            exit 1
+          fi
+          if ! sha="$(gh api "repos/$GH_REPO/commits/${REF//@/%40}" --jq .sha)"; then
+            echo "::error::'$REF' is neither a tag nor a commit of this repository"
+            exit 1
+          fi
+          status="$(gh api "repos/$GH_REPO/compare/$sha...main" --jq .status)"
+          if [ "$status" != ahead ] && [ "$status" != identical ]; then
+            echo "::error::$REF ($sha) is not on main"
+            exit 1
+          fi
+          ci="$(gh api "repos/$GH_REPO/commits/$sha/check-runs?check_name=CI&filter=latest" --jq '.check_runs[0].conclusion // "missing"')"
+          if [ "$ci" != success ]; then
+            echo "::error::CI on $REF ($sha) is $ci, not success"
+            exit 1
+          fi
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Deploying \`$REF\` ($sha)" >> "$GITHUB_STEP_SUMMARY"
+
+  images:
+    name: Images
+    needs: commit
+    if: inputs.images != '[]' && inputs.images != ''
+    uses: ./.github/workflows/images.yml
+    with:
+      sha: ${{ needs.commit.outputs.sha }}
+      images: ${{ inputs.images }}
+      rebuild: ${{ inputs.rebuild }}
+    permissions:
+      contents: read
+      packages: write
+
+  deploy:
+    name: Deploy to the VPS
+    needs: [commit, images]
+    # Images is skipped when there is nothing to build.
+    if: >-
+      always() && needs.commit.result == 'success' &&
+      (needs.images.result == 'success' || needs.images.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: production
+      url: ${{ inputs.url }}
+    permissions:
+      contents: read
+      packages: read
+
+    env:
+      SHA: ${{ needs.commit.outputs.sha }}
+      RELEASE: ${{ needs.commit.outputs.ref }}
+      DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+      DEPLOY_USER: ${{ vars.DEPLOY_USER || 'deploy' }}
+      FILES: ${{ inputs.files }}
+      ENV_FILES: ${{ inputs.env-files }}
+      COMPOSE: ${{ inputs.compose }}
+      WAIT_TIMEOUT: ${{ inputs.wait-timeout }}
+      CADDY: ${{ inputs.caddy }}
+      CHECKS: ${{ inputs.checks }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SHA }}
+
+      # The host key is pinned (DEPLOY_KNOWN_HOSTS, from `ssh-keyscan`), so a
+      # server that is not ours is refused rather than trusted on first use.
+      - name: Set up SSH
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy
+          chmod 600 ~/.ssh/deploy
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          cat > ~/.ssh/config <<EOF
+          Host production
+            HostName $DEPLOY_HOST
+            User $DEPLOY_USER
+            IdentityFile ~/.ssh/deploy
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+          EOF
+
+      # Each file is written whole from the `production` environment, mode
+      # 600, and the one it replaces stays beside it as `<file>.previous`; an
+      # edit made on the server is overwritten. Every file is built before any
+      # is sent, so a missing required value stops the job with nothing
+      # written. A value is single-quoted when it holds anything beyond plain
+      # URL characters, so neither Compose nor systemd reads into it; one with
+      # a single quote or a line break is refused.
+      - name: Write the production variables
+        if: inputs.env-files != ''
+        env:
+          SECRETS_JSON: ${{ toJSON(secrets) }}
+          VARS_JSON: ${{ toJSON(vars) }}
+        run: |
+          umask 077
+          files=()
+          while read -r target entries; do
+            [ -n "$target" ] || continue
+            file="$(mktemp -p "$RUNNER_TEMP")"
+            printf '# Written by the Deploy workflow of %s from its production\n# environment: change it there, not here.\n' "$GITHUB_REPOSITORY" > "$file"
+            for entry in $entries; do
+              required=false
+              if [[ "$entry" == *! ]]; then
+                entry="${entry%!}"
+                required=true
+              fi
+              key="${entry%%=*}"
+              name="${entry#*=}"
+              value="$(jq -r --arg name "$name" '.[$name] // empty' <<< "$SECRETS_JSON")"
+              if [ -z "$value" ]; then
+                value="$(jq -r --arg name "$name" '.[$name] // empty' <<< "$VARS_JSON")"
+              fi
+              if [ -z "$value" ]; then
+                if [ "$required" = true ]; then
+                  echo "::error::$name is not set in the production environment"
+                  exit 1
+                fi
+                continue
+              fi
+              if [[ "$value" == *"'"* || "$value" == *$'\n'* ]]; then
+                echo "::error::$name holds a single quote or a line break"
+                exit 1
+              fi
+              if [[ "$value" =~ ^[A-Za-z0-9._:/@+=,%?\&~-]+$ ]]; then
+                printf '%s=%s\n' "$key" "$value" >> "$file"
+              else
+                printf "%s='%s'\n" "$key" "$value" >> "$file"
+              fi
+            done
+            files+=("$target=$file")
+          done <<< "$ENV_FILES"
+          for entry in "${files[@]}"; do
+            target="${entry%%=*}"
+            file="${entry#*=}"
+            # The target expands here, on the runner: it comes from the caller's workflow.
+            # shellcheck disable=SC2029
+            ssh production "set -e; umask 077; cat > '$target.new'; if [ -f '$target' ]; then cp -p '$target' '$target.previous'; fi; mv '$target.new' '$target'" < "$file"
+            rm -f "$file"
+            echo "$target written"
+          done
+
+      - name: Copy the files
+        if: inputs.files != ''
+        run: |
+          while read -r source target; do
+            [ -n "$source" ] || continue
+            scp -q "$source" "production:$target.new" < /dev/null
+            mode=644
+            if [[ "$target" == *.sh ]]; then
+              mode=755
+            fi
+            # /dev/null: ssh would otherwise read the rest of the list.
+            # shellcheck disable=SC2029
+            ssh production "chmod $mode '$target.new' && mv '$target.new' '$target'" < /dev/null
+            echo "$source -> $target"
+          done <<< "$FILES"
+
+      # A project with a PREFIX runs the images built for this commit:
+      # `release.env` records the commit and the release, so a manual
+      # `docker compose --env-file .env --env-file release.env up -d` on the
+      # server starts the same images, pulled with this run's GITHUB_TOKEN (no
+      # registry credential stays on the server). The others run
+      # version-pinned public images: `--pull missing` downloads only what a
+      # new tag needs, and `up -d` recreates only the containers whose
+      # definition changed. `--wait` fails the job if a service does not come
+      # up healthy; the previous container keeps serving until then.
+      - name: Start the Compose projects
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REGISTRY_USER: ${{ github.actor }}
+        run: |
+          # The scripts are expanded here, on purpose: they carry this run's values.
+          # shellcheck disable=SC2087
+          while read -r directory prefix; do
+            [ -n "$directory" ] || continue
+            echo "== $directory"
+            if [ -n "$prefix" ]; then
+              ssh production 'bash -s' <<EOF
+          set -euo pipefail
+          cd '$directory'
+          echo '$REGISTRY_TOKEN' | docker login ghcr.io -u '$REGISTRY_USER' --password-stdin > /dev/null
+          trap 'docker logout ghcr.io > /dev/null' EXIT
+          printf '%s_TAG=%s\n%s_RELEASE=%s\n' '$prefix' '$SHA' '$prefix' '$RELEASE' > release.env
+          docker compose --env-file .env --env-file release.env pull --quiet
+          docker compose --env-file .env --env-file release.env up -d --remove-orphans --wait --wait-timeout '$WAIT_TIMEOUT'
+          docker compose --env-file .env --env-file release.env ps --format 'table {{.Service}}\t{{.Image}}\t{{.Status}}'
+          EOF
+            else
+              ssh production 'bash -s' <<EOF
+          set -euo pipefail
+          cd '$directory'
+          docker compose up -d --pull missing --remove-orphans --wait --wait-timeout '$WAIT_TIMEOUT'
+          docker compose ps --format 'table {{.Service}}\t{{.Image}}\t{{.Status}}'
+          EOF
+            fi
+          done <<< "$COMPOSE"
+
+      # The previous sites files are kept until Caddy has accepted the new
+      # ones. `systemctl reload` refuses an invalid configuration and keeps the
+      # running one; the old files then go back, so a restart of Caddy would
+      # not trip over a broken one. They wait in a temporary directory, since
+      # `deploy` owns its files in /etc/caddy/sites but not the directory.
+      - name: Update the Caddy sites
+        if: inputs.caddy != ''
+        run: |
+          staging="$(ssh production 'mktemp -d')"
+          for file in $CADDY; do
+            scp -q "$file" "production:$staging/"
+          done
+          # shellcheck disable=SC2029
+          ssh production "STAGING='$staging' bash -s" <<'EOF'
+          set -euo pipefail
+          trap 'rm -rf "$STAGING"' EXIT
+          mkdir "$STAGING/previous"
+          for file in "$STAGING"/*.caddy; do
+            name="$(basename "$file")"
+            cp "/etc/caddy/sites/$name" "$STAGING/previous/$name"
+            cat "$file" > "/etc/caddy/sites/$name"
+          done
+          if ! sudo systemctl reload caddy; then
+            for file in "$STAGING"/previous/*.caddy; do
+              cat "$file" > "/etc/caddy/sites/$(basename "$file")"
+            done
+            echo "Caddy refused the new sites files; the previous ones are back." >&2
+            exit 1
+          fi
+          EOF
+
+      - name: Check the public URLs
+        if: inputs.checks != ''
+        run: |
+          failed=0
+          while read -r url expected; do
+            [ -n "$url" ] || continue
+            code=""
+            for _ in $(seq 1 12); do
+              code="$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 15 "$url" || true)"
+              [ "$code" = "$expected" ] && break
+              sleep 5
+            done
+            if [ "$code" = "$expected" ]; then
+              echo "$url -> $code"
+            else
+              echo "::error::$url answered $code, expected $expected"
+              failed=1
+            fi
+          done <<< "$CHECKS"
+          exit "$failed"
+
+      # Images no container uses and older than two weeks go. Recent ones stay
+      # on the server, so rolling back a few commits needs no download.
+      - name: Prune old images
+        run: ssh production 'docker image prune --all --force --filter "until=336h" > /dev/null'
