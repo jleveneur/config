@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json.schemastore.org/tsconfig",
+  "display": "Base",
+  "compilerOptions": {
+    "target": "es2024",
+    "lib": ["es2024"],
+    // Every consumer resolves like a bundler: Next compiles the apps and the
+    // packages they import, Bun runs the tests, the scripts, and Playwright,
+    // drizzle-kit runs the migrations. So relative imports carry no extension,
+    // and a `.ts` or `.tsx` one is a type error (TS5097): there is no
+    // `allowImportingTsExtensions`.
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "moduleDetection": "force",
+
+    // --- Strictness -------------------------------------------------------
+    // Beyond `strict`. Each of these catches a class of real bug.
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "noPropertyAccessFromIndexSignature": true,
+    "noImplicitReturns": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "useUnknownInCatchVariables": true,
+    "forceConsistentCasingInFileNames": true,
+
+    // --- Module semantics -------------------------------------------------
+    // verbatimModuleSyntax makes import elision predictable.
+    // erasableSyntaxOnly bans enum, namespaces, and parameter properties, which
+    // guarantees every file is type-strippable rather than requiring
+    // compilation. That is what makes source-only internal packages work
+    // uniformly across Next and Bun.
+    "verbatimModuleSyntax": true,
+    "erasableSyntaxOnly": true,
+    "isolatedModules": true,
+    "resolveJsonModule": true,
+    "allowJs": false,
+
+    // --- Emit -------------------------------------------------------------
+    // Internal packages are never built; the apps are bundled by Next.
+    "noEmit": true,
+    "sourceMap": true,
+    "declaration": false,
+    "incremental": true,
+
+    // Third-party .d.ts errors are not ours to fix.
+    "skipLibCheck": true
+  },
+  "exclude": ["node_modules", "dist", ".next", "coverage"]
+}

@@ -1,0 +1,36 @@
+# Git hooks shared by jleveneur's repositories. A repository extends this file
+# and adds its own pre-push jobs:
+#
+#   extends:
+#     - node_modules/@jleveneur/config/lefthook.yml
+#
+# Hooks are fast on purpose. Pre-commit is sub-second; pre-push is seconds. A
+# slow hook gets bypassed with --no-verify, and a bypassed hook protects
+# nothing. CI is the real gate.
+
+pre-commit:
+  parallel: true
+  jobs:
+    - name: format
+      glob: "*.{ts,tsx,js,jsx,mjs,cjs,json,jsonc,css,md,yaml,yml}"
+      # Mirrors ignorePatterns in .oxfmtrc.json. oxfmt exits 2 when every file
+      # it was handed is ignored, so without this a lockfile-only commit (every
+      # lockfile-maintenance bump) fails a hook that had nothing to do.
+      exclude:
+        - "bun.lock"
+        - "**/*.generated.*"
+      run: bunx oxfmt {staged_files}
+      stage_fixed: true
+
+    - name: lint
+      glob: "*.{ts,tsx,js,jsx,mjs,cjs}"
+      exclude:
+        - "**/next-env.d.ts"
+      # Syntax-only here. Type-aware lint needs the whole program and belongs
+      # in `bun run check`, not in a per-file hook.
+      run: bunx oxlint {staged_files}
+
+commit-msg:
+  jobs:
+    - name: commitlint
+      run: bunx commitlint --edit {1}
