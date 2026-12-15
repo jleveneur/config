@@ -1,9 +1,9 @@
 {
   "name": "@jleveneur/config",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
-  "description": "TypeScript, Oxlint, commitlint and Lefthook configuration shared by jleveneur's repositories, installed from GitHub.",
+  "description": "TypeScript, Oxlint, Oxfmt, commitlint and Lefthook configuration shared by jleveneur's repositories, installed from GitHub.",
   "license": "MIT",
   "type": "module",
-  "files": ["tsconfig", "oxlint", "commitlint.js", "lefthook.yml"]
+  "files": ["tsconfig", "oxlint", "oxfmt.js", "oxfmt.d.ts", "commitlint.js", "lefthook.yml"]
 }
